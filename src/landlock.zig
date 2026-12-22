@@ -106,6 +106,7 @@ pub const Scope = packed struct(u2) {
 };
 
 /// CLONE_NEW* values are sparse. Use Linux's bit positions, including NEWTIME.
+/// Keep the padding bits clear. Use raw.Namespace for newer kernel flags.
 pub const Namespaces = packed struct(u31) {
     _0: u7 = 0,
     time: bool = false,
@@ -199,6 +200,8 @@ pub const Rule = union(enum) {
     };
 
     /// Resolve a name relative to the working directory when the rule is added.
+    /// On files, all three path and descriptor helpers drop directory rights.
+    /// A grant of only directory rights on a file fails with NotDir.
     pub fn path(name: []const u8, allow: Fs) Rule {
         return pathAt(linux.AT.FDCWD, name, allow);
     }
@@ -228,8 +231,11 @@ pub const Rule = union(enum) {
     }
 };
 
-/// Each handled operation is denied unless granted by a rule in this layer.
-/// A null permission category is unhandled. An empty set denies every member.
+/// fs and net select operations to deny by default. Rules grant exceptions.
+/// Handling any filesystem right also denies cross-directory links and
+/// renames unless refer is handled and granted on both directories.
+/// For capabilities and namespaces, null leaves the category unhandled
+/// and an empty set denies every member.
 pub const Policy = struct {
     fs: Fs = .{},
     net: Net = .{},
@@ -268,6 +274,10 @@ pub const Policy = struct {
 
     fn attributes(p: Policy) !raw.RulesetAttr {
         const q = p.quiet;
+        // Linux silently ignores unknown namespace bits, including unrelated
+        // clone flags passed through @fromBackingInt.
+        const ns = @backingInt(p.namespaces orelse Namespaces{}) | @backingInt(q.namespaces);
+        if (ns & ~@backingInt(Namespaces.all) != 0) return error.InvalidNamespaceMask;
         if (@backingInt(q.fs) & ~@backingInt(p.fs) != 0 or
             @backingInt(q.net) & ~@backingInt(p.net) != 0 or
             @backingInt(q.scope) & ~@backingInt(p.scope) != 0 or
@@ -293,6 +303,8 @@ pub const Policy = struct {
 pub const Options = struct {
     /// Set to 11 or higher to require atomic no_new_privs.
     min_abi: u32 = 1,
+    /// Replace the Landlock domain and logging configuration of all sibling
+    /// threads with the caller's new configuration (ABI 8).
     tsync: bool = false,
     log_same_exec_off: bool = false,
     log_new_exec_on: bool = false,
@@ -376,8 +388,10 @@ pub const Ruleset = struct {
         try raw.addRule(self.fd, .{ .path_beneath = .{ .parent_fd = fd, .allowed_access = mask } }, .{ .quiet = quiet });
     }
 
+    /// Apply a snapshot of the ruleset to the calling thread and its future
+    /// children. See Options.tsync for existing threads. Later additions to
+    /// the ruleset do not change this layer. Already-open files retain access.
     /// Irreversible. Before ABI 11, no_new_privs may remain set on error.
-    /// Without tsync only the current thread and its future children are covered.
     pub fn restrict(self: Ruleset) !void {
         const o = self.options;
         if (self.abi < o.requiredAbi()) return error.UnsupportedAbi;
@@ -393,6 +407,7 @@ pub const Ruleset = struct {
 };
 
 /// Apply a complete layer and close the ruleset descriptor on every path.
+/// The same thread, descriptor and no_new_privs caveats as Ruleset.restrict apply.
 pub fn restrict(policy: Policy) !void {
     const ruleset = try Ruleset.init(policy);
     defer ruleset.deinit();
@@ -451,6 +466,12 @@ test "invalid policies are rejected before creating a descriptor" {
     try std.testing.expectError(error.UnsupportedAbi, fake.restrict());
     try std.testing.expectError(error.InvalidPath, fake.add(.path("/tmp\x00/a", .ro)));
     try std.testing.expectError(error.NameTooLong, fake.add(.path(&@as([std.posix.PATH_MAX]u8, @splat('x')), .ro)));
+}
+
+test "namespace masks reject unrelated clone flags" {
+    const invalid: Namespaces = @fromBackingInt(linux.CLONE.VM | linux.CLONE.NEWNET);
+    try std.testing.expectError(error.InvalidNamespaceMask, Ruleset.init(.{ .namespaces = invalid }));
+    try std.testing.expectError(error.InvalidNamespaceMask, Ruleset.init(.{ .namespaces = .{}, .quiet = .{ .namespaces = invalid } }));
 }
 
 test "every capability and namespace uses its Linux bit number" {

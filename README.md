@@ -20,7 +20,7 @@ zig build -Doptimize=small -p ~/.local
 # Check kernel support
 landlock probe
 
-# Run tests without TCP access
+# Deny TCP bind and connect
 landlock run tcp none -- make test
 
 # Allow TCP connections to ports 80 and 443
@@ -46,7 +46,7 @@ landlock check rx ./app ro input rw output tcp none
 | `rx PATH`          | Read and execute             |
 | `rwx PATH`         | Read, write and execute      |
 | `tcp none`         | Deny TCP bind and connect    |
-| `udp none`         | Deny UDP bind and send       |
+| `udp none`         | Deny UDP bind, connect, send |
 | `tcp bind PORTS`   | Allow TCP binds              |
 | `tcp connect PORTS`| Allow TCP connections        |
 | `udp bind PORTS`   | Allow UDP binds              |
@@ -55,8 +55,9 @@ landlock check rx ./app ro input rw output tcp none
 | `caps LIST`        | Allow selected capabilities  |
 | `namespaces LIST`  | Allow selected namespaces    |
 
-Rules are additive. Paths must exist. Dynamically linked executables
-also need access to their loader and libraries.
+Grants are additive. Paths must exist. Dynamically linked executables
+also need access to their loader and libraries. For a UDP client,
+`udp bind 0 udp send 53` allows an ephemeral local port and remote port 53.
 
 Run `landlock help` for all available rules and options.
 
@@ -66,7 +67,7 @@ Run `landlock help` for all available rules and options.
 zig fetch --save git+https://github.com/angt/landlock.zig
 ```
 
-In `build.zig`:
+Import the module in `build.zig`.
 
 ```zig
 const dep = b.dependency("landlock", .{
@@ -77,7 +78,11 @@ const dep = b.dependency("landlock", .{
 exe.root_module.addImport("landlock", dep.module("landlock"));
 ```
 
-### Restrict the current process
+### Restrict the calling thread
+
+`fs` and `net` select what to restrict. Rules grant exceptions.
+Use `.ro` on a path to grant reads. Setting `.fs = .ro` alone still permits writes.
+Both examples use `.fs = .all`, which requires ABI 9 or newer.
 
 ```zig
 const landlock = @import("landlock");
@@ -113,9 +118,12 @@ try rs.add(.port(443, .{ .connect_tcp = true }));
 try rs.restrict();
 ```
 
-The library requires no allocator. Use `landlock.abiVersion()` to query
-kernel support and `landlock.raw` to access the underlying system calls.
+To opt into fewer filesystem restrictions on older kernels, use
+`.fs = .supported(try landlock.abiVersion())`. TCP still requires ABI 4.
+The library needs no allocator. `landlock.raw` exposes the system calls.
 
-Restrictions are irreversible and apply to the calling thread and its
-future children. Use `.options = .{ .tsync = true }` to include existing
-threads.
+Apply restrictions before opening sensitive files or starting threads.
+Existing file descriptors can retain access. Restrictions are irreversible
+and inherited by new threads and child processes. On ABI 8 or newer,
+`.options = .{ .tsync = true }` replaces the Landlock configuration of
+all sibling threads with the caller's new configuration.

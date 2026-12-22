@@ -171,8 +171,8 @@ const Config = struct {
         }
     }
 
-    fn resolve(c: *Config, abi: u32) !void {
-        const p = &c.policy;
+    fn resolve(c: *const Config, abi: u32) !landlock.Policy {
+        var p = c.policy;
         var path_grant = false;
         var quiet_path = false;
         for (c.paths.items) |path| {
@@ -200,7 +200,7 @@ const Config = struct {
         }
         if (c.denied & grants != 0 or c.denied & ~@backingInt(p.net) != 0) return error.ConflictingProtocol;
         if (grants & ~@backingInt(p.net) != 0) return error.UnhandledPortRight;
-        if (abi < p.requiredAbi()) return error.UnsupportedAbi;
+        return p;
     }
 };
 
@@ -319,8 +319,7 @@ fn probe(w: *std.Io.Writer, abi: u32) !void {
     try w.flush();
 }
 
-fn printPolicy(w: *std.Io.Writer, c: *const Config, abi: u32) !void {
-    const p = c.policy;
+fn printPolicy(w: *std.Io.Writer, c: *const Config, p: landlock.Policy, abi: u32) !void {
     try w.print("policy enforced in launcher on Landlock ABI {d}\n", .{abi});
     try printSet(w, "handled fs", p.fs);
     try printSet(w, "handled net", p.net);
@@ -388,7 +387,7 @@ fn run(init: std.process.Init) !u8 {
         }
     }
     var args: Args = .{ .rest = argv };
-    var c = parse(arena, &args) catch |err| {
+    const c = parse(arena, &args) catch |err| {
         const reason = switch (err) {
             error.OutOfMemory => return err,
             error.UnknownRule => "unknown rule",
@@ -406,17 +405,17 @@ fn run(init: std.process.Init) !u8 {
         return 2;
     };
     const abi = try landlock.abiVersion();
-    c.resolve(abi) catch |err| switch (err) {
+    const policy = try c.resolve(abi);
+    const rs = landlock.Ruleset.init(policy) catch |err| switch (err) {
         error.UnsupportedAbi => {
-            std.debug.print("landlock: need Landlock ABI {d}, kernel provides {d}\n", .{ c.policy.requiredAbi(), abi });
+            std.debug.print("landlock: need Landlock ABI {d}, kernel provides {d}\n", .{ policy.requiredAbi(), abi });
             return 125;
         },
         else => return err,
     };
-    const rs = try landlock.Ruleset.init(c.policy);
     defer rs.deinit();
     for (c.paths.items) |path| rs.add(.{ .path_beneath = path }) catch |err| {
-        const reason = if (err == error.InvalidArgument and @backingInt(path.allow) & ~@backingInt(c.policy.fs) != 0)
+        const reason = if (err == error.InvalidArgument and @backingInt(path.allow) & ~@backingInt(policy.fs) != 0)
             "grant exceeds fs mask (use 'path' for exact rights)"
         else
             @errorName(err);
@@ -431,12 +430,12 @@ fn run(init: std.process.Init) !u8 {
         return error.CannotSealDescriptors;
     try rs.restrict();
     if (c.command.len == 0) {
-        try printPolicy(&stdout.interface, &c, abi);
+        try printPolicy(&stdout.interface, &c, policy, rs.abi);
         return 0;
     }
     const err = std.process.replace(init.io, .{ .argv = c.command });
     std.debug.print("landlock: \"{f}\": {s}\n", .{ std.zig.fmtString(c.command[0]), @errorName(err) });
-    if (err == error.AccessDenied and (c.policy.fs.execute or c.policy.fs.read_file))
+    if (err == error.AccessDenied and (policy.fs.execute or policy.fs.read_file))
         std.debug.print("check read and execute access for the executable, interpreter and loader\n", .{});
     return if (err == error.FileNotFound) 127 else 126;
 }
@@ -492,27 +491,26 @@ test "defaults, explicit policies, and ABI floors" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var c = try parseTest(a, &.{ "check", "ro", ".", "tcp", "connect", "443", "udp", "bind", "0" });
+    const c = try parseTest(a, &.{ "check", "ro", ".", "tcp", "connect", "443", "udp", "bind", "0" });
     try expectError(error.PathDefaultsNeedAbi3, c.resolve(2));
-    try expectError(error.UnsupportedAbi, c.resolve(6));
-    var all = try parseTest(a, &.{ "check", "ro", ".", "tcp", "connect", "443", "udp", "bind", "0" });
-    try all.resolve(10);
-    try expect(@backingInt(all.policy.fs) == @backingInt(landlock.Fs.all));
-    try expect(@backingInt(all.policy.net) == @backingInt(landlock.Net.all));
-    try expect(all.ports.items.len == 2 and all.ports.items[0].allow.connect_tcp);
-    var tcp = try parseTest(a, &.{ "check", "tcp", "connect", "80" });
-    try tcp.resolve(4);
-    try expect(@backingInt(tcp.policy.net) == @backingInt(landlock.Net.tcp) and @backingInt(tcp.policy.fs) == 0);
-    var bad = try parseTest(a, &.{ "check", "tcp", "bind", "0", "net", "connect_tcp" });
+    const older = try c.resolve(6);
+    try expect(!older.fs.resolve_unix and older.requiredAbi() == 10);
+    const all = try c.resolve(10);
+    try expect(@backingInt(all.fs) == @backingInt(landlock.Fs.all));
+    try expect(@backingInt(all.net) == @backingInt(landlock.Net.all));
+    try expect(c.ports.items.len == 2 and c.ports.items[0].allow.connect_tcp);
+    const tcp = try parseTest(a, &.{ "check", "tcp", "connect", "80" });
+    const client = try tcp.resolve(4);
+    try expect(@backingInt(client.net) == @backingInt(landlock.Net.tcp) and @backingInt(client.fs) == 0);
+    const bad = try parseTest(a, &.{ "check", "tcp", "bind", "0", "net", "connect_tcp" });
     try expectError(error.UnhandledPortRight, bad.resolve(12));
-    var limited = try parseTest(a, &.{ "check", "fs", "supported", "ro", "." });
-    try limited.resolve(1);
-    try expect(@backingInt(limited.policy.fs) == 0x1fff);
-    var privs = try parseTest(a, &.{ "check", "caps", "none", "namespaces", "user,net" });
-    try expectError(error.UnsupportedAbi, privs.resolve(11));
-    try privs.resolve(12);
-    try expect(@backingInt(privs.policy.capabilities.?) == 0);
-    try expect(@backingInt(privs.policy.namespaces.?) == linux.CLONE.NEWUSER | linux.CLONE.NEWNET);
+    const limited = try parseTest(a, &.{ "check", "fs", "supported", "ro", "." });
+    try expect(@backingInt((try limited.resolve(1)).fs) == 0x1fff);
+    const privs = try parseTest(a, &.{ "check", "caps", "none", "namespaces", "user,net" });
+    const permissions = try privs.resolve(11);
+    try expect(permissions.requiredAbi() == 12);
+    try expect(@backingInt(permissions.capabilities.?) == 0);
+    try expect(@backingInt(permissions.namespaces.?) == linux.CLONE.NEWUSER | linux.CLONE.NEWNET);
 }
 
 test "run and check share policy and stop at the first command separator" {
@@ -520,11 +518,10 @@ test "run and check share policy and stop at the first command separator" {
     defer arena.deinit();
     const a = arena.allocator();
     const rules = &.{ "rx", "/bin", "ro", "input a,1", "rw", "./tcp", "tcp", "connect", "443,8443", "udp", "none" };
-    var run_config = try parseTest(a, &(.{"run"} ++ rules.* ++ .{ "--", "check", "--net", "--", "a b" }));
-    var check_config = try parseTest(a, &(.{"check"} ++ rules.*));
-    try run_config.resolve(12);
-    try check_config.resolve(12);
-    try std.testing.expectEqualDeep(check_config.policy, run_config.policy);
+    const run_config = try parseTest(a, &(.{"run"} ++ rules.* ++ .{ "--", "check", "--net", "--", "a b" }));
+    const check_config = try parseTest(a, &(.{"check"} ++ rules.*));
+    const policy = try run_config.resolve(12);
+    try std.testing.expectEqualDeep(try check_config.resolve(12), policy);
     try std.testing.expectEqualDeep(check_config.paths.items, run_config.paths.items);
     try std.testing.expectEqualDeep(check_config.ports.items, run_config.ports.items);
     try expect(check_config.command.len == 0);
@@ -532,7 +529,7 @@ test "run and check share policy and stop at the first command separator" {
     try std.testing.expectEqualStrings("--", run_config.command[2]);
     try std.testing.expectEqualStrings("a b", run_config.command[3]);
     try std.testing.expectEqual(8443, run_config.ports.items[1].port);
-    try std.testing.expectEqual(@backingInt(landlock.Net.all), @backingInt(run_config.policy.net));
+    try std.testing.expectEqual(@backingInt(landlock.Net.all), @backingInt(policy.net));
 }
 
 test "reject ambiguous paths, conflicting modes, malformed ports and missing actions" {
@@ -550,11 +547,11 @@ test "reject ambiguous paths, conflicting modes, malformed ports and missing act
     try expectError(error.MissingCommand, parseTest(a, &.{ "run", "tcp", "none" }));
     try expectError(error.UnknownCommand, parseTest(a, &.{ "ro", ".", "--", "true" }));
     try expectError(error.DuplicateRule, parseTest(a, &.{ "check", "tcp", "none", "tcp", "none" }));
-    var bad = try parseTest(a, &.{ "check", "tcp", "none", "tcp", "bind", "80" });
+    const bad = try parseTest(a, &.{ "check", "tcp", "none", "tcp", "bind", "80" });
     try expectError(error.ConflictingProtocol, bad.resolve(12));
-    var other = try parseTest(a, &.{ "check", "udp", "send", "53", "udp", "none" });
+    const other = try parseTest(a, &.{ "check", "udp", "send", "53", "udp", "none" });
     try expectError(error.ConflictingProtocol, other.resolve(12));
-    var mix = try parseTest(a, &.{ "check", "net", "tcp", "udp", "none" });
+    const mix = try parseTest(a, &.{ "check", "net", "tcp", "udp", "none" });
     try expectError(error.ConflictingProtocol, mix.resolve(12));
 }
 
@@ -562,16 +559,16 @@ test "quiet masks and object markers must be paired in either order" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var fs = try parseTest(a, &.{ "check", "ro", ".", "quiet-fs", "read_file" });
+    const fs = try parseTest(a, &.{ "check", "ro", ".", "quiet-fs", "read_file" });
     try expectError(error.UnpairedQuietPath, fs.resolve(12));
-    var path = try parseTest(a, &.{ "check", "fs", "all", "quiet-path", "." });
+    const path = try parseTest(a, &.{ "check", "fs", "all", "quiet-path", "." });
     try expectError(error.UnpairedQuietPath, path.resolve(12));
-    var net = try parseTest(a, &.{ "check", "tcp", "none", "quiet-net", "tcp" });
+    const net = try parseTest(a, &.{ "check", "tcp", "none", "quiet-net", "tcp" });
     try expectError(error.UnpairedQuietPort, net.resolve(12));
-    var port = try parseTest(a, &.{ "check", "tcp", "none", "quiet-port", "80" });
+    const port = try parseTest(a, &.{ "check", "tcp", "none", "quiet-port", "80" });
     try expectError(error.UnpairedQuietPort, port.resolve(12));
-    var both = try parseTest(a, &.{ "check", "quiet-path", ".", "quiet-fs", "read_file", "fs", "all", "tcp", "none", "quiet-net", "tcp", "quiet-port", "80" });
-    try both.resolve(10);
+    const both = try parseTest(a, &.{ "check", "quiet-path", ".", "quiet-fs", "read_file", "fs", "all", "tcp", "none", "quiet-net", "tcp", "quiet-port", "80" });
+    _ = try both.resolve(10);
 }
 
 test "one command grammar, no flag forms" {
@@ -587,17 +584,14 @@ test "exact masks and protocol rules share grants regardless of order" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var exact = try parseTest(a, &.{ "check", "port", "connect_tcp", "443,53", "port", "bind_udp", "0", "port", "connect_send_udp", "53", "net", "all" });
-    var dns = try parseTest(a, &.{ "check", "tcp", "connect", "443,53", "udp", "bind", "0", "udp", "send", "53" });
-    try exact.resolve(10);
-    try dns.resolve(10);
+    const exact = try parseTest(a, &.{ "check", "port", "connect_tcp", "443,53", "port", "bind_udp", "0", "port", "connect_send_udp", "53", "net", "all" });
+    const dns = try parseTest(a, &.{ "check", "tcp", "connect", "443,53", "udp", "bind", "0", "udp", "send", "53" });
     try std.testing.expectEqualDeep(exact.ports.items, dns.ports.items);
-    try std.testing.expectEqualDeep(exact.policy, dns.policy);
-    var unsupported = try parseTest(a, &.{ "check", "tcp", "none", "udp", "none" });
-    try expectError(error.UnsupportedAbi, unsupported.resolve(9));
-    var narrow = try parseTest(a, &.{ "check", "net", "connect_tcp", "tcp", "connect", "80" });
-    try narrow.resolve(4);
-    try std.testing.expectEqualDeep(landlock.Net{ .connect_tcp = true }, narrow.policy.net);
-    var conflict = try parseTest(a, &.{ "check", "port", "bind_udp", "0", "udp", "none" });
+    try std.testing.expectEqualDeep(try exact.resolve(10), try dns.resolve(10));
+    const unsupported = try parseTest(a, &.{ "check", "tcp", "none", "udp", "none" });
+    try expect((try unsupported.resolve(9)).requiredAbi() == 10);
+    const narrow = try parseTest(a, &.{ "check", "net", "connect_tcp", "tcp", "connect", "80" });
+    try std.testing.expectEqualDeep(landlock.Net{ .connect_tcp = true }, (try narrow.resolve(4)).net);
+    const conflict = try parseTest(a, &.{ "check", "port", "bind_udp", "0", "udp", "none" });
     try expectError(error.ConflictingProtocol, conflict.resolve(10));
 }

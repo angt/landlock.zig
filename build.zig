@@ -29,6 +29,7 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run landlock").dependOn(&run.step);
 
     const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&exe.step);
     for ([_]*std.Build.Module{ lib, exe.root_module }) |mod| {
         const tests = b.addTest(.{ .root_module = mod });
         test_step.dependOn(&b.addRunArtifact(tests).step);
